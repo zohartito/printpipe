@@ -22,6 +22,7 @@ from printpipe.meshgen import (
     default_registry,
     get_provider,
 )
+from printpipe.meshgen.providers import _worker_measurements
 from printpipe.meshgen.smoke import (
     _smoke_provider,
     build_media_meshgen_smoke_status,
@@ -290,6 +291,182 @@ def test_successful_trellis2_smoke_records_receipt_and_env_handoff(
     assert status["overall_status"] == "passed"
     assert action is not None
     assert action["start_command"].startswith("export PRINTPIPE_TRELLIS2_COMMAND=")
+
+
+WORKER_MEASUREMENTS = {
+    "schema_version": 1,
+    "pipeline_type": "1024_cascade",
+    "seed": 0,
+    "output_format": "stl",
+    "load_seconds": 0,
+    "inference_seconds": 17.25,
+    "export_seconds": 0.0,
+    "wall_seconds": 21.5,
+    "peak_gpu_memory_allocated_mb": 0.0,
+    "peak_gpu_memory_reserved_mb": 23552.5,
+    "vertex_count": 0,
+    "face_count": 12,
+    "watertight": False,
+    "scale_factor": 80.0,
+    "bbox_size_mm": [80.0, 40.0, 0],
+    "output_bytes": 684,
+}
+
+
+def _runner_stdout(worker_result) -> str:
+    return json.dumps({"output_path": "ignored", "worker_result": worker_result})
+
+
+def _receipt_measurements(layout):
+    summary = json.loads((layout.meshgen_dir / "summary.json").read_text())
+    attempts = [
+        json.loads(line)
+        for line in (layout.meshgen_dir / "attempts.jsonl").read_text().splitlines()
+    ]
+    return [
+        (record["artifact"] or {}).get("metadata", {}).get("worker_measurements")
+        for record in (summary, attempts[-1])
+    ]
+
+
+def _stdout_runner(stdout: str, *, returncode: int = 0, write_output: bool = True):
+    def runner(argv, *, timeout_seconds):
+        if write_output:
+            output = Path(argv[argv.index("--output") + 1])
+            output.write_bytes(FIXTURE_STL.read_bytes())
+        return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr="")
+
+    return runner
+
+
+def test_trellis2_receipts_keep_allowlisted_worker_measurements(tmp_path: Path):
+    layout = _layout(tmp_path, "run-trellis2-measurements")
+    worker_result = {
+        **WORKER_MEASUREMENTS,
+        "device": "secret GPU host name",
+        "error": "should not be copied",
+        "model": "microsoft/TRELLIS.2-4B",
+    }
+    provider = Trellis2Provider(
+        command=("trellis2-runner",), runner=_stdout_runner(_runner_stdout(worker_result))
+    )
+
+    result = provider.generate(_image_request(layout), layout)
+
+    assert result.status == StageStatus.SUCCEEDED
+    assert result.artifact.metadata["worker_measurements"] == WORKER_MEASUREMENTS
+    assert _receipt_measurements(layout) == [WORKER_MEASUREMENTS, WORKER_MEASUREMENTS]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",
+        "not json",
+        "[1, 2, 3]",
+        json.dumps({"output_path": "x"}),
+        _runner_stdout("not a dict"),
+        _runner_stdout({"unknown": 1}),
+    ],
+)
+def test_trellis2_absent_or_malformed_runner_json_adds_no_measurements(tmp_path: Path, stdout):
+    layout = _layout(tmp_path, "run-trellis2-no-measurements")
+    provider = Trellis2Provider(command=("trellis2-runner",), runner=_stdout_runner(stdout))
+
+    result = provider.generate(_image_request(layout), layout)
+
+    assert result.status == StageStatus.SUCCEEDED
+    assert "worker_measurements" not in result.artifact.metadata
+    assert _receipt_measurements(layout) == [None, None]
+
+
+def test_trellis2_drops_invalid_types_and_non_finite_measurements(tmp_path: Path):
+    layout = _layout(tmp_path, "run-trellis2-invalid-measurements")
+    worker_result = {
+        "schema_version": True,
+        "pipeline_type": "x" * 500,
+        "seed": 1.5,
+        "output_format": 3,
+        "load_seconds": float("nan"),
+        "inference_seconds": float("inf"),
+        "export_seconds": -1.0,
+        "wall_seconds": "12",
+        "peak_gpu_memory_allocated_mb": None,
+        "vertex_count": 3.0,
+        "face_count": -4,
+        "watertight": 1,
+        "scale_factor": float("-inf"),
+        "bbox_size_mm": [80.0, float("nan"), 1.0],
+        "output_bytes": 0,
+        "peak_gpu_memory_reserved_mb": 512.0,
+    }
+    provider = Trellis2Provider(
+        command=("trellis2-runner",), runner=_stdout_runner(_runner_stdout(worker_result))
+    )
+
+    result = provider.generate(_image_request(layout), layout)
+
+    expected = {"peak_gpu_memory_reserved_mb": 512.0, "output_bytes": 0}
+    assert result.status == StageStatus.SUCCEEDED
+    assert result.artifact.metadata["worker_measurements"] == expected
+    for malformed in ([80.0, 40.0], [80.0, "40", 1.0], {"x": 1}):
+        payload = {"worker_result": {"bbox_size_mm": malformed}}
+        assert _worker_measurements(payload) == {}
+
+
+@pytest.mark.parametrize("returncode,write_output", [(4, False), (0, False)])
+def test_trellis2_failures_stay_failures_without_measurements(
+    tmp_path: Path, returncode, write_output
+):
+    layout = _layout(tmp_path, "run-trellis2-failed-measurements")
+    provider = Trellis2Provider(
+        command=("trellis2-runner",),
+        runner=_stdout_runner(
+            _runner_stdout(WORKER_MEASUREMENTS), returncode=returncode, write_output=write_output
+        ),
+    )
+
+    result = provider.generate(_image_request(layout), layout)
+
+    assert result.status == StageStatus.FAILED
+    assert result.artifact is None
+    summary = json.loads((layout.meshgen_dir / "summary.json").read_text())
+    assert summary["status"] == "failed"
+    assert summary["artifact"] is None
+
+
+def test_trellis2_smoke_receipts_keep_worker_measurements(tmp_path: Path, clean_provider_env):
+    fake_runner = tmp_path / "fake_trellis2_measured.py"
+    fake_runner.write_text(
+        "import argparse, json, shutil\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--output', required=True)\n"
+        "args, _ = parser.parse_known_args()\n"
+        f"shutil.copyfile({FIXTURE_STL.as_posix()!r}, args.output)\n"
+        f"worker_result = json.loads({json.dumps(WORKER_MEASUREMENTS)!r})\n"
+        "worker_result['load_seconds'] = float('nan')\n"
+        "worker_result['device'] = 'gpu'\n"
+        "print(json.dumps({'output_path': args.output, 'worker_result': worker_result}))\n",
+        encoding="utf-8",
+    )
+    clean_provider_env.setenv(
+        "PRINTPIPE_TRELLIS2_COMMAND",
+        f"{Path(sys.executable).as_posix()} {fake_runner.as_posix()}",
+    )
+    source = tmp_path / "reference.png"
+    _write_png(source)
+    runs_dir = tmp_path / "smoke-runs"
+
+    payload = run_media_meshgen_smoke(source, runs_dir=runs_dir)
+
+    expected = {key: value for key, value in WORKER_MEASUREMENTS.items() if key != "load_seconds"}
+    assert payload["status"] == "succeeded"
+    (run_dir,) = [path for path in runs_dir.iterdir() if path.is_dir()]
+    meshgen_dir = run_dir / "20_meshgen"
+    summary = json.loads((meshgen_dir / "summary.json").read_text())
+    attempt = json.loads((meshgen_dir / "attempts.jsonl").read_text().splitlines()[-1])
+    assert summary["artifact"]["metadata"]["worker_measurements"] == expected
+    assert attempt["artifact"]["metadata"]["worker_measurements"] == expected
 
 
 def _write_png(path: Path) -> None:
