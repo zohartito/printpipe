@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -474,6 +475,7 @@ class Hunyuan3DProvider:
                 "command": argv,
                 "source_output_path": str(source_output),
                 "sha256": output_hash,
+                **self._success_metadata(completed),
             },
         )
         result = MeshGenResult(
@@ -629,6 +631,13 @@ class Hunyuan3DProvider:
             return candidate
         return None
 
+    def _success_metadata(
+        self,
+        completed: subprocess.CompletedProcess[str],
+    ) -> dict[str, Any]:
+        """Extra artifact metadata for a successful run; none by default."""
+        return {}
+
     def _vendor_message(self, completed: subprocess.CompletedProcess[str]) -> str | None:
         parts = []
         if completed.stdout:
@@ -692,6 +701,77 @@ class Trellis2Provider(Hunyuan3DProvider):
     display_name = "TRELLIS.2 image-to-3D command"
     model_id = "microsoft/TRELLIS.2-4B"
     command_env = TRELLIS2_COMMAND_ENV
+
+    def _success_metadata(
+        self,
+        completed: subprocess.CompletedProcess[str],
+    ) -> dict[str, Any]:
+        measurements = _worker_measurements(_runner_payload(completed.stdout))
+        return {"worker_measurements": measurements} if measurements else {}
+
+
+def _runner_payload(stdout: str | None) -> dict[str, Any]:
+    """The runner's JSON summary: all of stdout, else its last non-empty line."""
+    text = (stdout or "").strip()
+    lines = text.splitlines()
+    for candidate in (text, lines[-1] if lines else ""):
+        try:
+            payload = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return {}
+
+
+def _is_number(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value) and value >= 0
+    return _is_count(value)
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_label(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 32
+
+
+def _is_bbox(value: Any) -> bool:
+    return isinstance(value, list) and len(value) == 3 and all(map(_is_number, value))
+
+
+_WORKER_MEASUREMENT_CHECKS: dict[str, Callable[[Any], bool]] = {
+    "schema_version": _is_count,
+    "pipeline_type": _is_label,
+    "seed": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "output_format": _is_label,
+    "load_seconds": _is_number,
+    "inference_seconds": _is_number,
+    "export_seconds": _is_number,
+    "wall_seconds": _is_number,
+    "peak_gpu_memory_allocated_mb": _is_number,
+    "peak_gpu_memory_reserved_mb": _is_number,
+    "vertex_count": _is_count,
+    "face_count": _is_count,
+    "watertight": lambda value: isinstance(value, bool),
+    "scale_factor": _is_number,
+    "bbox_size_mm": _is_bbox,
+    "output_bytes": _is_count,
+}
+
+
+def _worker_measurements(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Typed allowlist of TRELLIS.2 worker_result fields; drops anything else."""
+    worker_result = payload.get("worker_result")
+    if not isinstance(worker_result, dict):
+        return {}
+    return {
+        key: worker_result[key]
+        for key, is_valid in _WORKER_MEASUREMENT_CHECKS.items()
+        if key in worker_result and is_valid(worker_result[key])
+    }
 
 
 class MediaCommandMeshProvider(Hunyuan3DProvider):
