@@ -385,6 +385,67 @@ def test_run_slice_command_writes_stdout_stderr_logs_and_parsed_result(tmp_path:
     assert (layout.slice_dir / "bambu_slice_stderr.log").read_text(encoding="utf-8") == "minor warning\n"
 
 
+def test_bambu_plate_warning_fails_slice_even_when_process_succeeds(tmp_path: Path):
+    layout = FakeRunLayout(tmp_path / "70_slice")
+    warning = "It seems object case has floating regions. Please re-orient the object or enable support generation."
+    payload = json.dumps({
+        "return_code": 0,
+        "error_string": "Success.",
+        "sliced_plates": [{"warning_message": ""}, {"warning_message": warning}],
+    })
+    command = [
+        sys.executable, "-c",
+        "from pathlib import Path; "
+        f"Path({str(layout.slice_dir / 'result.json')!r}).write_text({payload!r})",
+    ]
+
+    result = run_slice_command(command, layout)
+    receipt = slice_result_to_receipt(result, layout)
+
+    assert result.return_code == 0
+    assert receipt.status == StageStatus.FAILED
+    assert "floating cantilever" in receipt.message
+    assert warning in receipt.message
+    saved = json.loads((layout.slice_dir / "slice_result.json").read_text())
+    assert warning in saved["errors"][0]
+
+
+def test_plate_warnings_are_deduplicated_and_not_reused_on_next_slice(tmp_path: Path):
+    layout = FakeRunLayout(tmp_path / "70_slice")
+    warning = "Check the model's thin features"
+    plate_only = "The nozzle may be too small for this filament"
+    payload = json.dumps({
+        "sliced_plates": [{"warning_message": m} for m in (warning, warning, plate_only)],
+    })
+    command = [
+        sys.executable, "-c",
+        "from pathlib import Path; "
+        f"Path({str(layout.slice_dir / 'result.json')!r}).write_text({payload!r}); "
+        f"print('Warning:', {warning!r})",
+    ]
+
+    result = run_slice_command(command, layout)
+    assert result.errors == ()
+    assert result.warnings == (warning, plate_only)
+    following = run_slice_command([sys.executable, "-c", "pass"], layout)
+    assert following.warnings == ()
+
+
+@pytest.mark.parametrize("payload", ["{", "null", '{"sliced_plates": 4}'])
+def test_unreadable_plate_report_preserves_slicer_diagnostics(tmp_path: Path, payload: str):
+    layout = FakeRunLayout(tmp_path / "70_slice")
+    result = run_slice_command([
+        sys.executable, "-c",
+        "from pathlib import Path; "
+        f"Path({str(layout.slice_dir / 'result.json')!r}).write_text({payload!r}); "
+        "print('Warning: part is outside the print bed'); raise SystemExit(2)",
+    ], layout)
+
+    assert result.return_code == 2
+    assert any("off-bed" in error for error in result.errors)
+    assert any("result.json" in warning for warning in result.warnings)
+
+
 def test_run_slice_command_records_gcode_path_when_named_in_output(tmp_path: Path):
     layout = FakeRunLayout(tmp_path / "70_slice")
     gcode_path = layout.slice_dir / "plate_1.gcode"

@@ -531,6 +531,7 @@ def run_existing_mesh_pipeline_on_layout(
         else _slice_not_requested_receipt()
     )
     stages.append(slice_receipt)
+    warnings = (*warnings, *slice_receipt.metrics.get("warnings", ()))
     if run_slice and slice_receipt.status != StageStatus.SUCCEEDED:
         result = _write_pipeline_reports(
             layout,

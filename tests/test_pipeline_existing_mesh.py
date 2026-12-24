@@ -272,6 +272,7 @@ def test_existing_mesh_pipeline_runs_requested_slice_and_reports_success(
                 "return_code": 0,
                 "time_seconds": 3723,
                 "filament_g": 12.5,
+                "warnings": ("Check thin features",),
             },
         )
 
@@ -289,6 +290,7 @@ def test_existing_mesh_pipeline_runs_requested_slice_and_reports_success(
     assert ("slice", "succeeded") in {
         (stage["stage"], stage["status"]) for stage in report["stages"]
     }
+    assert "Check thin features" in report["warnings"]
     assert ("slice_log", "70_slice/slice_result.json") in {
         (artifact["kind"], artifact["path"]) for artifact in report["artifacts"]
     }

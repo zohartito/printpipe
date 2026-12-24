@@ -312,6 +312,32 @@ def parse_slice_estimate_from_text(text: str) -> SliceResult:
     )
 
 
+def _result_stamp(path: Path) -> tuple[int, int, int] | None:
+    """A reused slice directory may still have a previous plate report."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _plate_warnings(path: Path) -> tuple[str, ...]:
+    """Bambu can exit zero and report floating regions only in result.json."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ("Could not read Bambu result.json to check plate warnings.",)
+    plates = data.get("sliced_plates") if isinstance(data, dict) else None
+    if not isinstance(plates, list):
+        return ("Could not verify plate warnings in Bambu result.json.",)
+    messages = []
+    for plate in plates:
+        message = plate.get("warning_message") if isinstance(plate, dict) else None
+        if isinstance(message, str) and message.strip():
+            messages.append(message.strip())
+    return tuple(messages)
+
+
 def run_slice_command(command: Sequence[str | Path], run_layout: object) -> SliceResult:
     """Run a slicer command, save stdout/stderr logs, and return a parsed result."""
 
@@ -319,6 +345,8 @@ def run_slice_command(command: Sequence[str | Path], run_layout: object) -> Slic
     slice_dir.mkdir(parents=True, exist_ok=True)
     stdout_log = slice_dir / "bambu_slice_stdout.log"
     stderr_log = slice_dir / "bambu_slice_stderr.log"
+    plate_report = slice_dir / "result.json"
+    prior_stamp = _result_stamp(plate_report)
 
     completed = subprocess.run(
         [str(part) for part in command],
@@ -333,6 +361,17 @@ def run_slice_command(command: Sequence[str | Path], run_layout: object) -> Slic
     stderr_log.write_text(completed.stderr, encoding="utf-8")
 
     result = classify_slicer_output(completed.stdout, completed.stderr, completed.returncode)
+    stamp = _result_stamp(plate_report)
+    if stamp is not None and stamp != prior_stamp:
+        warnings = list(result.warnings)
+        errors = list(result.errors)
+        for message in _plate_warnings(plate_report):
+            failure = _hard_failure_for_line(message)
+            if failure:
+                errors.append(failure)
+            else:
+                warnings.append(message)
+        result = replace(result, warnings=_dedupe(warnings), errors=_dedupe(errors))
     gcode_path = _find_gcode_path(completed.stdout, completed.stderr, slice_dir)
     if gcode_path is not None:
         result = _merge_gcode_estimates(result, gcode_path)
